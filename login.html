@@ -260,21 +260,30 @@
             errorDiv.innerText = 'كلمة المرور يجب أن تكون 6 أحرف على الأقل';
             return;
         }
+        if (username.length < 2 || username.length > 30 || /[\/]/.test(username) || /^(\.\.?|__.*__)$/.test(username)) {
+            errorDiv.innerText = 'اسم المستخدم من 2 إلى 30 حرفاً وبدون علامة /';
+            return;
+        }
         try {
-            // Check username uniqueness
             const usernameCheck = await db.collection('usernames').doc(username).get();
             if (usernameCheck.exists) {
                 errorDiv.innerText = 'اسم المستخدم مستخدم بالفعل';
                 return;
             }
             const cred = await auth.createUserWithEmailAndPassword(email, password);
-            await cred.user.updateProfile({ displayName: username });
-            await db.collection('usernames').doc(username).set({ uid: cred.user.uid });
-            await db.collection('users').doc(cred.user.uid).set({
-                username: username,
-                email: email,
-                createdAt: firebase.firestore.FieldValue.serverTimestamp()
-            });
+            try {
+                const batch = db.batch();
+                batch.set(db.collection('usernames').doc(username), { uid: cred.user.uid });
+                batch.set(db.collection('users').doc(cred.user.uid), {
+                    username: username,
+                    createdAt: firebase.firestore.FieldValue.serverTimestamp()
+                });
+                await batch.commit();
+                await cred.user.updateProfile({ displayName: username });
+            } catch (e) {
+                await cred.user.delete();
+                throw e;
+            }
             successDiv.innerText = 'تم إنشاء الحساب بنجاح! جارٍ التحويل...';
             setTimeout(() => {
                 window.location.href = 'index.html';

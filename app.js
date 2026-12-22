@@ -1,4 +1,3 @@
-// Firebase Config (نفس البيانات مع إضافة measurementId)
 const firebaseConfig = {
     apiKey: "AIzaSyBGPtZG34gQYuRHS-L6XQVD2hJzQk82Wtk",
     authDomain: "wbl-22ec7.firebaseapp.com",
@@ -9,466 +8,463 @@ const firebaseConfig = {
     appId: "1:274287684930:web:f22ec7d9c56341dcc56cdb",
     measurementId: "G-WWMCVQ6Z09"
 };
-
 firebase.initializeApp(firebaseConfig);
 const db = firebase.firestore();
 const auth = firebase.auth();
-const storage = firebase.storage();
+const FV = firebase.firestore.FieldValue;
 
-// Globals
-let currentUser = null;
-let allBooks = [];
-let userFavorites = [];
-let userFollowings = [];
-let lastDoc = null;
-let isLoading = false;
-let cache = { books: null, timestamp: 0 };
-const CACHE_DURATION = 10 * 60 * 1000;
+const GENRES = ['فانتازيا','أكشن','مغامرات','غموض','رعب','تاريخي','دراما','رومانسي','خيال علمي','كوميدي','نفسي','فلسفي','تطوير الذات','ديني','أطفال'];
+const MAX_CHAPTER = 300000;   // حروف
+const MAX_COVER = 60000;      // طول صورة الغلاف بعد الضغط
+const PAGE_SIZE = 12;
 
-// Helper functions
+let currentUser = null, isAdmin = false;
+let allBooks = [], lastDoc = null, hasMore = true;
+let userFavorites = [], userFollowings = [];
+let renderId = 0;
+const viewed = new Set();
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+const go = path => { if (location.hash === '#' + path) route(); else location.hash = path; };
+const canEdit = book => currentUser && (book.authorId === currentUser.uid || isAdmin);
+const rating = b => b.ratingCount ? b.ratingSum / b.ratingCount : (b.rating || 0);
+const millis = b => b.createdAt?.toMillis ? b.createdAt.toMillis() : 0;
+const bookRef = id => db.collection('books').doc(id);
+const toBook = d => ({ id: d.id, ...d.data() });
+
 function showToast(msg) {
-    let t = document.createElement('div');
+    const t = document.createElement('div');
     t.className = 'toast';
-    t.innerText = msg;
+    t.textContent = msg;
     document.body.appendChild(t);
-    setTimeout(() => t.remove(), 2500);
+    setTimeout(() => t.remove(), 3000);
 }
-function showLoader(show) {
-    document.getElementById('loadingSpinner').style.display = show ? 'flex' : 'none';
-}
-function escapeHtml(str) {
-    if (!str) return '';
-    return str.replace(/[&<>]/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[m]);
+const showLoader = show => { $('loadingSpinner').style.display = show ? 'flex' : 'none'; };
+function fail(e, msg = 'حدث خطأ، حاول مرة أخرى') {
+    console.error(e);
+    showToast(e?.code === 'permission-denied' ? 'ليست لديك صلاحية لهذا الإجراء' : msg);
 }
 
-// Load books with infinite scroll
-async function loadBooks(reset = true, force = false) {
-    if (!force && cache.books && (Date.now() - cache.timestamp) < CACHE_DURATION) {
-        allBooks = cache.books;
+// المسودات تحفظ في المتصفح حتى لا يضيع النص
+const draft = {
+    get(k) { try { return JSON.parse(localStorage.getItem('wbl:' + k)); } catch { return null; } },
+    set(k, v) { try { localStorage.setItem('wbl:' + k, JSON.stringify(v)); } catch {} },
+    del(k) { try { localStorage.removeItem('wbl:' + k); } catch {} }
+};
+
+// تصغير الغلاف داخل المتصفح (بدون Firebase Storage)
+async function compressCover(file) {
+    const url = URL.createObjectURL(file);
+    try {
+        const img = new Image();
+        img.src = url;
+        await img.decode();
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        for (const [w, q] of [[300, .75], [260, .65], [220, .55], [180, .5]]) {
+            const h = w * 1.5;
+            canvas.width = w; canvas.height = h;
+            const scale = Math.max(w / img.width, h / img.height);
+            ctx.fillStyle = '#fff';
+            ctx.fillRect(0, 0, w, h);
+            ctx.drawImage(img, (w - img.width * scale) / 2, (h - img.height * scale) / 2, img.width * scale, img.height * scale);
+            const data = canvas.toDataURL('image/jpeg', q);
+            if (data.length <= MAX_COVER) return data;
+        }
+        throw new Error('cover too large');
+    } finally { URL.revokeObjectURL(url); }
+}
+
+function coverHtml(book, cls = 'card-cover', extra = '') {
+    const url = String(book.coverUrl || '');
+    const ok = /^(data:image\/(jpeg|webp);base64,|https:\/\/)/.test(url);
+    if (ok) return `<div class="${cls}"><img src="${esc(url)}" alt="" loading="lazy">${extra}</div>`;
+    const hue = [...String(book.title)].reduce((s, c) => s + c.charCodeAt(0), 0) % 360;
+    return `<div class="${cls} gen-cover" style="background:hsl(${hue},45%,35%)"><span>${esc(book.title)}</span>${extra}</div>`;
+}
+
+function card(book) {
+    const fav = userFavorites.includes(book.id);
+    const r = rating(book);
+    const stars = [1,2,3,4,5].map(i => `<i class="fas fa-star" style="color:${i <= Math.round(r) ? '#fbbf24' : '#d1d5db'}"></i>`).join('');
+    const heart = currentUser ? `<div class="favorite-icon ${fav ? 'active' : ''}" data-action="fav" data-id="${esc(book.id)}"><i class="fas fa-heart"></i></div>` : '';
+    return `<div class="book-card" data-link="/book/${esc(book.id)}">${coverHtml(book, 'card-cover', heart)}
+        <div class="card-info"><div class="card-title">${esc(book.title)}</div>
+        <div class="card-author" data-link="/author/${esc(book.authorId)}">${esc(book.authorName)}</div>
+        <div class="rating-stars">${stars} (${r.toFixed(1)})</div></div></div>`;
+}
+const grid = (books, empty = 'لا توجد كتب') => books.length ? `<div class="books-grid">${books.map(card).join('')}</div>` : `<p>${empty}</p>`;
+
+async function loadBooks(reset) {
+    if (reset) { lastDoc = null; hasMore = true; }
+    let q = db.collection('books').orderBy('createdAt', 'desc').limit(PAGE_SIZE);
+    if (lastDoc) q = q.startAfter(lastDoc);
+    const snap = await q.get();
+    const books = snap.docs.map(toBook);
+    allBooks = reset ? books : [...allBooks, ...books];
+    if (snap.docs.length) lastDoc = snap.docs[snap.docs.length - 1];
+    hasMore = snap.docs.length === PAGE_SIZE;
+}
+async function getBook(id) {
+    const snap = await bookRef(id).get();
+    return snap.exists ? toBook(snap) : null;
+}
+async function booksByAuthor(uid) {
+    const snap = await db.collection('books').where('authorId', '==', uid).get();
+    return snap.docs.map(toBook).sort((a, b) => millis(b) - millis(a));
+}
+async function getChapters(bookId) {
+    const snap = await bookRef(bookId).collection('chapters').orderBy('number').get();
+    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+}
+const moreBtn = () => hasMore ? '<div style="text-align:center;margin-top:1.5rem"><button class="btn-outline" data-action="more">تحميل المزيد</button></div>' : '';
+
+// ---------- الصفحات ----------
+async function renderHome(el) {
+    if (!allBooks.length) await loadBooks(true);
+    el.innerHTML = `<h2>📚 أحدث الكتب</h2>${grid(allBooks)}${moreBtn()}`;
+}
+
+async function renderExplore(el) {
+    if (!allBooks.length) await loadBooks(true);
+    let genre = 'الكل';
+    el.innerHTML = `<input id="search" class="auth-input" placeholder="🔍 بحث بالعنوان أو الكاتب...">
+        <div class="filter-bar">${['الكل', ...GENRES].map(g => `<button class="filter-chip" data-genre="${g}">${g}</button>`).join('')}</div>
+        <div id="exploreGrid"></div>${moreBtn()}`;
+    const draw = () => {
+        const s = $('search').value.trim().toLowerCase();
+        $('exploreGrid').innerHTML = grid(allBooks.filter(b =>
+            (genre === 'الكل' || b.genres?.includes(genre)) &&
+            (!s || `${b.title} ${b.authorName}`.toLowerCase().includes(s))));
+    };
+    $('search').oninput = draw;
+    el.querySelectorAll('[data-genre]').forEach(btn => btn.onclick = () => { genre = btn.dataset.genre; draw(); });
+    draw();
+}
+
+async function renderLibrary(el) {
+    if (!currentUser) return needLogin(el);
+    const books = (await Promise.all(userFavorites.map(id => allBooks.find(b => b.id === id) || getBook(id)))).filter(Boolean);
+    el.innerHTML = `<h2>مكتبتي</h2>${grid(books, 'لا توجد كتب مفضلة')}`;
+}
+
+function needLogin(el) {
+    el.innerHTML = '<div class="panel"><p>سجل دخولك للمتابعة</p><a class="btn-primary" href="login.html">تسجيل الدخول</a></div>';
+}
+
+async function renderBook(el, id) {
+    const book = await getBook(id);
+    if (!book) return go('/');
+    if (!viewed.has(id)) {
+        viewed.add(id);
+        bookRef(id).update({ views: FV.increment(1) }).catch(console.error);
+    }
+    const chapters = book.bookType === 'pdf' ? [] : await getChapters(id);
+    let mine = 0;
+    if (currentUser) {
+        const r = await db.collection('bookRatings').doc(`${currentUser.uid}_${id}`).get();
+        if (r.exists) mine = r.data().value;
+    }
+    const list = chapters.map(c => `<div class="chapter-item" data-link="/read/${esc(id)}/${esc(c.id)}"><span>📖 الفصل ${Number(c.number)}: ${esc(c.title)}</span><i class="fas fa-arrow-left"></i></div>`).join('') || (book.bookType === 'pdf' ? '' : '<p>لا توجد فصول بعد</p>');
+    el.innerHTML = `<div class="panel">
+        <div class="book-head">${coverHtml(book, 'detail-cover')}<div>
+            <h1>${esc(book.title)}</h1>
+            <p><span class="author-link" data-link="/author/${esc(book.authorId)}">✍️ ${esc(book.authorName)}</span></p>
+            <div>${(book.genres || []).map(g => `<span class="filter-chip">${esc(g)}</span>`).join(' ')}</div>
+            <p>⭐ ${rating(book).toFixed(1)} | 👁️ ${Number(book.views) || 0}</p>
+            <p class="pre">${esc(book.description)}</p>
+            <button class="btn-primary" data-link="/read/${esc(id)}">ابدأ القراءة</button>
+            ${currentUser ? `<button class="btn-outline" data-action="fav" data-id="${esc(id)}">❤️ ${userFavorites.includes(id) ? 'أزل من المفضلة' : 'أضف للمفضلة'}</button>` : ''}
+        </div></div>
+        ${canEdit(book) ? `<div class="actions"><button class="btn-outline" data-link="/edit-book/${esc(id)}">✏️ تعديل الكتاب</button><button class="btn-outline" data-link="/chapters/${esc(id)}">📑 إدارة الفصول</button><button class="btn-danger" data-action="delete-book" data-id="${esc(id)}">🗑️ حذف الكتاب</button></div>` : ''}
+        <hr><h3>التقييم</h3><div>${[1,2,3,4,5].map(i => `<i class="fas fa-star rate" data-action="rate" data-id="${esc(id)}" data-value="${i}" style="color:${i <= mine ? '#fbbf24' : '#d1d5db'}"></i>`).join('')}</div>
+        <h3>الفصول</h3>${list}</div>`;
+}
+
+async function renderReader(el, id, chapterId) {
+    const book = await getBook(id);
+    if (!book) return go('/');
+    const back = `<button class="btn-outline" data-link="/book/${esc(id)}">العودة</button>`;
+    if (book.bookType === 'pdf') {
+        const url = /^https:\/\//.test(book.pdfUrl || '') ? book.pdfUrl : '';
+        el.innerHTML = `<iframe src="${esc(url)}" width="100%" style="height:85vh"></iframe>${back}`;
         return;
     }
-    if (reset) { allBooks = []; lastDoc = null; }
-    if (isLoading) return;
-    isLoading = true;
+    const chapters = await getChapters(id);
+    if (!chapters.length) { showToast('لا توجد فصول'); return go('/book/' + id); }
+    const i = chapterId ? chapters.findIndex(c => c.id === chapterId) : 0;
+    if (i < 0) return go('/book/' + id);
+    const c = chapters[i], prev = chapters[i - 1], next = chapters[i + 1];
+    el.innerHTML = `<div class="panel"><div class="row"><h2>${esc(c.title)}</h2>${back}</div>
+        <div class="reader-content pre">${esc(c.content)}</div>
+        <div class="row">${prev ? `<button class="btn-outline" data-link="/read/${esc(id)}/${esc(prev.id)}">« السابق</button>` : '<span></span>'}${next ? `<button class="btn-outline" data-link="/read/${esc(id)}/${esc(next.id)}">التالي »</button>` : '<span></span>'}</div></div>`;
+}
+
+// إنشاء وتعديل الكتاب
+async function renderBookForm(el, id) {
+    if (!currentUser) return needLogin(el);
+    const book = id ? await getBook(id) : null;
+    if (id && (!book || !canEdit(book))) return go('/');
+    const selected = new Set(book?.genres || []);
+    el.innerHTML = `<div class="panel"><h2>${book ? '✏️ تعديل الكتاب' : '📖 كتاب جديد'}</h2>
+        <input id="title" class="auth-input" maxlength="150" placeholder="العنوان" value="${esc(book?.title)}">
+        <textarea id="desc" class="auth-input" rows="4" maxlength="3000" placeholder="الوصف">${esc(book?.description)}</textarea>
+        <label>صورة الغلاف (اختياري)</label><input type="file" id="cover" accept="image/*">
+        <p>التصنيفات (حتى 5)</p><div class="filter-bar">${GENRES.map(g => `<button type="button" class="filter-chip ${selected.has(g) ? 'active' : ''}" data-genre="${g}">${g}</button>`).join('')}</div>
+        <button class="btn-primary" id="save">${book ? 'حفظ التعديلات' : 'إنشاء الكتاب وإضافة الفصول'}</button></div>`;
+    el.querySelectorAll('[data-genre]').forEach(btn => btn.onclick = () => {
+        const g = btn.dataset.genre;
+        if (selected.has(g)) selected.delete(g);
+        else if (selected.size < 5) selected.add(g);
+        else return showToast('5 تصنيفات كحد أقصى');
+        btn.classList.toggle('active');
+    });
+    $('save').onclick = async () => {
+        const data = { title: $('title').value.trim(), description: $('desc').value.trim(), genres: [...selected] };
+        if (!data.title || !data.description || !data.genres.length) return showToast('املأ الحقول واختر تصنيفاً');
+        $('save').disabled = true;
+        try {
+            const file = $('cover').files[0];
+            if (file) {
+                try { data.coverUrl = await compressCover(file); }
+                catch (e) { $('save').disabled = false; return showToast('تعذرت قراءة الصورة، جرّب صورة أخرى'); }
+            }
+            let bookId = id;
+            if (book) await bookRef(id).update({ ...data, updatedAt: FV.serverTimestamp() });
+            else {
+                const ref = await db.collection('books').add({ coverUrl: '', ...data, authorId: currentUser.uid, authorName: currentUser.username, bookType: 'chapters', views: 0, ratingSum: 0, ratingCount: 0, chaptersCount: 0, createdAt: FV.serverTimestamp() });
+                bookId = ref.id;
+            }
+            allBooks = [];
+            showToast('تم الحفظ');
+            go(book ? '/book/' + bookId : '/chapters/' + bookId);
+        } catch (e) { $('save').disabled = false; fail(e, 'تعذر الحفظ'); }
+    };
+}
+
+async function renderChapters(el, id) {
+    const book = await getBook(id);
+    if (!book || !canEdit(book)) return go('/');
+    const chapters = await getChapters(id);
+    el.innerHTML = `<div class="panel"><h2>فصول: ${esc(book.title)}</h2>
+        <button class="btn-primary" data-link="/chapter/${esc(id)}">➕ فصل جديد</button>
+        ${chapters.map(c => `<div class="chapter-item"><span>${Number(c.number)}. ${esc(c.title)}</span><span><button class="btn-outline" data-link="/chapter/${esc(id)}/${esc(c.id)}">تعديل</button> <button class="btn-danger" data-action="delete-chapter" data-id="${esc(id)}" data-chapter="${esc(c.id)}">حذف</button></span></div>`).join('')}
+        <button class="btn-outline" data-link="/book/${esc(id)}">رجوع للكتاب</button></div>`;
+}
+
+async function renderChapterForm(el, bookId, chapterId) {
+    const book = await getBook(bookId);
+    if (!book || !canEdit(book)) return go('/');
+    const chapters = await getChapters(bookId);
+    const chapter = chapters.find(c => c.id === chapterId);
+    if (chapterId && !chapter) return go('/chapters/' + bookId);
+    const key = `${currentUser.uid}:${bookId}:${chapterId || 'new'}`;
+    const saved = draft.get(key);
+    const start = saved || chapter || {};
+    el.innerHTML = `<div class="panel"><h2>${chapter ? 'تعديل الفصل' : 'فصل جديد'}</h2>
+        ${saved ? '<p>📝 استعدنا مسودة غير محفوظة. <button class="btn-outline" id="discard">تجاهلها</button></p>' : ''}
+        <input id="chTitle" class="auth-input" maxlength="200" placeholder="عنوان الفصل" value="${esc(start.title)}">
+        <textarea id="chContent" class="auth-input" rows="15" placeholder="اكتب أو الصق النص هنا...">${esc(start.content)}</textarea>
+        <p id="count"></p>
+        <button class="btn-primary" id="save">حفظ الفصل</button> <button class="btn-outline" data-link="/chapters/${esc(bookId)}">رجوع</button></div>`;
+    const count = () => $('count').textContent = `${$('chContent').value.length.toLocaleString('en')} / ${MAX_CHAPTER.toLocaleString('en')} حرف`;
+    count();
+    el.querySelector('.panel').oninput = () => { count(); draft.set(key, { title: $('chTitle').value, content: $('chContent').value }); };
+    if (saved) $('discard').onclick = () => { draft.del(key); route(); };
+    $('save').onclick = async () => {
+        const title = $('chTitle').value.trim(), content = $('chContent').value.trim();
+        if (!title || !content) return showToast('املأ العنوان والمحتوى');
+        if (content.length > MAX_CHAPTER) return showToast('الفصل طويل جداً، قسّمه إلى فصلين');
+        $('save').disabled = true;
+        try {
+            const col = bookRef(bookId).collection('chapters');
+            if (chapter) await col.doc(chapterId).update({ title, content });
+            else {
+                const number = chapters.reduce((m, c) => Math.max(m, c.number), 0) + 1;
+                await col.add({ number, title, content, createdAt: FV.serverTimestamp() });
+                await bookRef(bookId).update({ chaptersCount: chapters.length + 1 });
+            }
+            draft.del(key);
+            showToast('تم الحفظ');
+            go('/chapters/' + bookId);
+        } catch (e) { $('save').disabled = false; fail(e, 'تعذر الحفظ، نصك محفوظ كمسودة'); }
+    };
+}
+
+async function renderPublish(el) {
+    if (!currentUser) return needLogin(el);
+    const books = await booksByAuthor(currentUser.uid);
+    const followers = await db.collection('followers').where('authorId', '==', currentUser.uid).get();
+    el.innerHTML = `<h2>لوحة النشر</h2>
+        <div class="panel row"><span>📚 الكتب: ${books.length}</span><span>👁️ المشاهدات: ${books.reduce((s, b) => s + (b.views || 0), 0)}</span><span>👥 المتابعون: ${followers.size}</span></div>
+        <p><button class="btn-primary" data-link="/create-book">📖 كتاب جديد</button></p>
+        ${books.map(b => `<div class="chapter-item"><span><strong>${esc(b.title)}</strong><br>فصول: ${Number(b.chaptersCount) || 0}</span><span><button class="btn-outline" data-link="/book/${esc(b.id)}">فتح</button> <button class="btn-outline" data-link="/chapters/${esc(b.id)}">الفصول</button></span></div>`).join('')}`;
+}
+
+async function renderAuthor(el, uid) {
+    const names = await db.collection('usernames').where('uid', '==', uid).limit(1).get();
+    const books = await booksByAuthor(uid);
+    const name = names.docs[0]?.id || books[0]?.authorName;
+    if (!name) return go('/');
+    const followers = await db.collection('followers').where('authorId', '==', uid).get();
+    el.innerHTML = `<div class="panel" style="text-align:center"><h2>${esc(name)}</h2>
+        <p>📚 ${books.length} كتب | 👥 ${followers.size} متابع</p>
+        ${currentUser && currentUser.uid !== uid ? `<button class="btn-primary" data-action="follow" data-id="${esc(uid)}" data-name="${esc(name)}">${userFollowings.includes(uid) ? 'إلغاء المتابعة' : 'متابعة'}</button>` : ''}
+        </div><h3>كتب الكاتب</h3>${grid(books)}`;
+}
+
+function renderProfile(el) {
+    if (!currentUser) return needLogin(el);
+    el.innerHTML = `<div class="panel" style="text-align:center"><h2>${esc(currentUser.username)}</h2><p>${esc(currentUser.email)}</p><button class="btn-danger" data-action="logout">تسجيل الخروج</button></div>`;
+}
+
+function renderAbout(el) {
+    el.innerHTML = '<div class="panel"><h1>عالم بين سطور (WBL)</h1><p>منصة عربية لتمكين الكتّاب والقراء.</p><button class="btn-primary" data-link="/explore">ابدأ القراءة الآن</button></div>';
+}
+
+// ---------- الإجراءات ----------
+const actions = {
+    async fav({ id }) {
+        if (!currentUser) return location.href = 'login.html';
+        const next = userFavorites.includes(id) ? userFavorites.filter(x => x !== id) : [...userFavorites, id];
+        await db.collection('favorites').doc(currentUser.uid).set({ books: next });
+        userFavorites = next;
+        await route();
+    },
+    async rate({ id, value }) {
+        if (!currentUser) return location.href = 'login.html';
+        const v = Number(value);
+        const rRef = db.collection('bookRatings').doc(`${currentUser.uid}_${id}`);
+        await db.runTransaction(async tx => {
+            const [book, old] = [await tx.get(bookRef(id)), await tx.get(rRef)];
+            const b = book.data();
+            tx.set(rRef, { bookId: id, userId: currentUser.uid, value: v });
+            tx.update(bookRef(id), {
+                ratingSum: (b.ratingSum || 0) + v - (old.exists ? old.data().value : 0),
+                ratingCount: (b.ratingCount || 0) + (old.exists ? 0 : 1)
+            });
+        });
+        allBooks = [];
+        showToast('تم التقييم');
+        await route();
+    },
+    async follow({ id, name }) {
+        const col = db.collection('followers');
+        if (userFollowings.includes(id)) {
+            const q = await col.where('followerId', '==', currentUser.uid).get();
+            await Promise.all(q.docs.filter(d => d.data().authorId === id).map(d => d.ref.delete()));
+            userFollowings = userFollowings.filter(x => x !== id);
+        } else {
+            await col.doc(`${currentUser.uid}_${id}`).set({ authorId: id, followerId: currentUser.uid, authorName: name, followerName: currentUser.username, createdAt: FV.serverTimestamp() });
+            userFollowings.push(id);
+        }
+        await route();
+    },
+    async more() {
+        const y = window.scrollY;
+        await loadBooks(false);
+        await route();
+        window.scrollTo(0, y);
+    },
+    async 'delete-book'({ id }) {
+        if (!confirm('حذف الكتاب وكل فصوله نهائياً؟')) return;
+        const chapters = await bookRef(id).collection('chapters').get();
+        for (const d of chapters.docs) await d.ref.delete();
+        await bookRef(id).delete();
+        allBooks = [];
+        showToast('تم حذف الكتاب');
+        go('/publish');
+    },
+    async 'delete-chapter'({ id, chapter }) {
+        if (!confirm('حذف الفصل نهائياً؟')) return;
+        await bookRef(id).collection('chapters').doc(chapter).delete();
+        const left = await getChapters(id);
+        await bookRef(id).update({ chaptersCount: left.length });
+        await route();
+    },
+    async logout() { await auth.signOut(); location.hash = '/'; location.reload(); }
+};
+
+// ---------- التنقل (hash يعمل على GitHub Pages) ----------
+const routes = [
+    [/^\/$/, 'homePage', renderHome],
+    [/^\/explore$/, 'explorePage', renderExplore],
+    [/^\/library$/, 'libraryPage', renderLibrary],
+    [/^\/publish$/, 'publishPage', renderPublish],
+    [/^\/profile$/, 'profilePage', renderProfile],
+    [/^\/about$/, 'aboutPage', renderAbout],
+    [/^\/create-book$/, 'createBookPage', el => renderBookForm(el)],
+    [/^\/edit-book\/([^/]+)$/, 'createBookPage', renderBookForm],
+    [/^\/book\/([^/]+)$/, 'bookDetailPage', renderBook],
+    [/^\/read\/([^/]+)(?:\/([^/]+))?$/, 'readerPage', renderReader],
+    [/^\/chapters\/([^/]+)$/, 'manageChaptersPage', renderChapters],
+    [/^\/chapter\/([^/]+)(?:\/([^/]+))?$/, 'addChapterPage', renderChapterForm],
+    [/^\/author\/([^/]+)$/, 'authorPage', renderAuthor]
+];
+
+async function route() {
+    const path = location.hash.slice(1) || '/';
+    const found = routes.find(r => r[0].test(path));
+    if (!found) return go('/');
+    const [regex, pageId, render] = found;
+    const mine = ++renderId;
     showLoader(true);
-    try {
-        let query = db.collection('books').orderBy('createdAt', 'desc').limit(12);
-        if (lastDoc) query = query.startAfter(lastDoc);
-        const snap = await query.get();
-        if (!snap.empty) lastDoc = snap.docs[snap.docs.length - 1];
-        const newBooks = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-        allBooks = reset ? newBooks : [...allBooks, ...newBooks];
-        if (reset) { cache.books = allBooks; cache.timestamp = Date.now(); }
-    } catch (e) {
-        console.error(e);
-        showToast('خطأ في تحميل الكتب');
+    document.querySelectorAll('.page').forEach(p => { p.classList.remove('active-page'); p.innerHTML = ''; });
+    const el = $(pageId);
+    el.classList.add('active-page');
+    try { await render(el, ...path.match(regex).slice(1)); }
+    catch (e) { fail(e, 'تعذر تحميل الصفحة'); }
+    if (mine === renderId) showLoader(false);
+}
+
+const openSidebar = () => { $('sidebar').classList.add('open'); $('sidebarOverlay').classList.add('active'); };
+const closeSidebar = () => { $('sidebar').classList.remove('open'); $('sidebarOverlay').classList.remove('active'); };
+
+// مستمع واحد لكل الأزرار
+document.addEventListener('click', async e => {
+    const el = e.target.closest('[data-action],[data-link]');
+    if (!el) return;
+    e.preventDefault();
+    if (el.dataset.action) {
+        try { await actions[el.dataset.action](el.dataset); } catch (err) { fail(err); }
+    } else {
+        closeSidebar();
+        window.scrollTo(0, 0);
+        go(el.dataset.link);
     }
-    showLoader(false);
-    isLoading = false;
+});
+$('menuToggle').onclick = openSidebar;
+$('closeSidebar').onclick = closeSidebar;
+$('sidebarOverlay').onclick = closeSidebar;
+$('fabPublish').onclick = () => currentUser ? go('/create-book') : location.href = 'login.html';
+
+function updateSidebar() {
+    $('profileNavLink').innerHTML = currentUser
+        ? `<div class="nav-link" data-link="/profile"><i class="fas fa-user-circle"></i> ${esc(currentUser.username)}</div>`
+        : '<a class="nav-link" href="login.html"><i class="fas fa-sign-in-alt"></i> دخول / حساب جديد</a>';
+    $('logoutSidebar').innerHTML = currentUser ? '<div class="nav-link" data-action="logout"><i class="fas fa-sign-out-alt"></i> تسجيل الخروج</div>' : '';
 }
 
 async function loadUserData() {
-    if (!currentUser) return;
-    const userDoc = await db.collection('users').doc(currentUser.uid).get();
-    if (userDoc.exists) currentUser.username = userDoc.data().username || currentUser.email.split('@')[0];
-    const favSnap = await db.collection('favorites').doc(currentUser.uid).get();
-    userFavorites = favSnap.exists ? favSnap.data().books : [];
-    const followSnap = await db.collection('followers').where('followerId', '==', currentUser.uid).get();
-    userFollowings = followSnap.docs.map(d => d.data().authorId);
+    const uid = currentUser.uid;
+    const [user, fav, follows, admin] = await Promise.all([
+        db.collection('users').doc(uid).get(),
+        db.collection('favorites').doc(uid).get(),
+        db.collection('followers').where('followerId', '==', uid).get(),
+        db.collection('admins').doc(uid).get()
+    ]);
+    currentUser.username = user.exists ? user.data().username : (currentUser.displayName || 'عضو');
+    userFavorites = fav.exists ? fav.data().books || [] : [];
+    userFollowings = follows.docs.map(d => d.data().authorId);
+    isAdmin = admin.exists;
 }
 
-async function toggleFavorite(bookId) {
-    if (!currentUser) { window.location.href = 'login.html'; return; }
-    const was = userFavorites.includes(bookId);
-    userFavorites = was ? userFavorites.filter(i => i !== bookId) : [...userFavorites, bookId];
-    await db.collection('favorites').doc(currentUser.uid).set({ books: userFavorites });
-    showToast(was ? 'أزيلت من المفضلة' : 'أضيفت للمفضلة');
-    refreshCurrentPage();
-}
-
-async function toggleFollow(authorId, authorName) {
-    if (!currentUser) { window.location.href = 'login.html'; return; }
-    const isFollowing = userFollowings.includes(authorId);
-    if (isFollowing) {
-        const q = await db.collection('followers').where('authorId', '==', authorId).where('followerId', '==', currentUser.uid).get();
-        q.forEach(d => d.ref.delete());
-        userFollowings = userFollowings.filter(id => id !== authorId);
-        showToast('توقفت عن متابعة الكاتب');
-    } else {
-        await db.collection('followers').add({ authorId, followerId: currentUser.uid, authorName, followerName: currentUser.username, createdAt: firebase.firestore.FieldValue.serverTimestamp() });
-        userFollowings.push(authorId);
-        showToast('تمت المتابعة');
-    }
-}
-
-function refreshCurrentPage() {
-    const active = document.querySelector('.page.active-page')?.id;
-    if (active === 'homePage') renderHome();
-    else if (active === 'explorePage') renderExplore();
-    else if (active === 'libraryPage') renderLibrary();
-    else if (active === 'bookDetailPage' && window.currentBookId) renderBookDetail({ id: window.currentBookId });
-    else if (active === 'authorPage' && window.currentAuthorId) renderAuthorPage({ id: window.currentAuthorId });
-}
-
-async function rateBook(bookId, value) {
-    if (!currentUser) { window.location.href = 'login.html'; return; }
-    await db.collection('ratings').doc(`${currentUser.uid}_${bookId}`).set({ bookId, userId: currentUser.uid, value });
-    const snap = await db.collection('ratings').where('bookId', '==', bookId).get();
-    let sum = 0, count = 0;
-    snap.forEach(d => { sum += d.data().value; count++; });
-    const avg = count ? sum / count : 0;
-    await db.collection('books').doc(bookId).update({ rating: avg });
-    showToast('تم التقييم');
-    if (window.currentBookId === bookId) renderBookDetail({ id: bookId });
-    else refreshCurrentPage();
-}
-
-function renderBookCard(book, isFav = null) {
-    const fav = (isFav !== null) ? isFav : (currentUser && userFavorites.includes(book.id));
-    let stars = '';
-    let rating = book.rating || 0;
-    for (let i = 1; i <= 5; i++) stars += `<i class="fas fa-star" style="color:${i <= Math.floor(rating) ? '#fbbf24' : '#d1d5db'}"></i>`;
-    return `<div class="book-card" data-link="/book/${book.id}">
-        <div class="card-cover lazyload" data-bg="${book.coverUrl || 'https://picsum.photos/id/104/200/300'}" style="background-image:url('data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 300'%3E%3Crect width='200' height='300' fill='%23e2e8f0'/%3E%3C/svg%3E')">
-            ${currentUser ? `<div class="favorite-icon ${fav ? 'active' : ''}" onclick="event.stopPropagation(); toggleFavorite('${book.id}')"><i class="fas fa-heart"></i></div>` : ''}
-        </div>
-        <div class="card-info">
-            <div class="card-title">${escapeHtml(book.title)}</div>
-            <div class="card-author" data-link="/author/${book.authorId}">${escapeHtml(book.authorName)}</div>
-            <div class="rating-stars">${stars} (${rating.toFixed(1)})</div>
-        </div>
-    </div>`;
-}
-
-function initLazyLoad() {
-    const lazyImgs = document.querySelectorAll('.lazyload');
-    const observer = new IntersectionObserver((entries) => {
-        entries.forEach(entry => {
-            if (entry.isIntersecting) {
-                const bg = entry.target.getAttribute('data-bg');
-                if (bg) entry.target.style.backgroundImage = `url('${bg}')`;
-                observer.unobserve(entry.target);
-            }
-        });
-    });
-    lazyImgs.forEach(img => observer.observe(img));
-}
-
-async function renderHome() {
-    if (allBooks.length === 0) await loadBooks(true);
-    const latest = allBooks.slice(0, 12);
-    document.getElementById('homePage').innerHTML = `<div><h2>📚 أحدث الكتب</h2></div><div class="books-grid" id="homeGrid">${latest.map(b => renderBookCard(b)).join('')}</div><div id="homeScrollTrigger" style="height: 20px;"></div>`;
-    initLazyLoad();
-    attachDataLinks();
-    const observer = new IntersectionObserver(async (entries) => {
-        if (entries[0].isIntersecting && !isLoading && allBooks.length >= 12) {
-            await loadBooks(false);
-            document.getElementById('homeGrid').innerHTML = allBooks.map(b => renderBookCard(b)).join('');
-            initLazyLoad();
-            attachDataLinks();
-        }
-    });
-    const trigger = document.getElementById('homeScrollTrigger');
-    if (trigger) observer.observe(trigger);
-}
-
-async function renderExplore() {
-    let filtered = [...allBooks];
-    const genresList = ['الكل', 'فانتازيا', 'أكشن', 'مغامرات', 'غموض', 'رعب', 'تاريخي', 'دراما', 'رومانسي', 'خيال علمي', 'كوميدي', 'نفسي', 'فلسفي', 'تطوير الذات', 'ديني', 'أطفال'];
-    const html = `<div><input type="text" id="exploreSearch" placeholder="🔍 بحث..." style="width:100%; padding:0.8rem; border-radius:2rem; border:1px solid var(--border);"></div><div class="filter-bar" id="exploreFilters" style="display:flex; flex-wrap:wrap; gap:0.5rem; margin:1rem 0;"></div><div id="exploreGrid" class="books-grid">${filtered.map(b => renderBookCard(b)).join('')}</div><div id="exploreScrollTrigger" style="height: 20px;"></div>`;
-    document.getElementById('explorePage').innerHTML = html;
-    const filtersDiv = document.getElementById('exploreFilters');
-    filtersDiv.innerHTML = genresList.map(g => `<button class="filter-chip" data-genre="${g}">${g}</button>`).join('');
-    document.querySelectorAll('.filter-chip').forEach(btn => {
-        btn.addEventListener('click', () => {
-            const genre = btn.dataset.genre;
-            let filteredByGenre = genre === 'الكل' ? allBooks : allBooks.filter(b => b.genres?.includes(genre));
-            const searchVal = document.getElementById('exploreSearch')?.value.toLowerCase();
-            if (searchVal) filteredByGenre = filteredByGenre.filter(b => b.title.toLowerCase().includes(searchVal));
-            document.getElementById('exploreGrid').innerHTML = filteredByGenre.map(b => renderBookCard(b)).join('');
-            initLazyLoad();
-            attachDataLinks();
-        });
-    });
-    document.getElementById('exploreSearch')?.addEventListener('input', () => renderExplore());
-    attachDataLinks();
-    initLazyLoad();
-    const observer = new IntersectionObserver(async (entries) => {
-        if (entries[0].isIntersecting && !isLoading && allBooks.length >= 12) {
-            await loadBooks(false);
-            renderExplore();
-        }
-    });
-    const trigger = document.getElementById('exploreScrollTrigger');
-    if (trigger) observer.observe(trigger);
-}
-
-async function renderLibrary() {
-    if (!currentUser) {
-        document.getElementById('libraryPage').innerHTML = '<div><p>سجل دخولك لترى مكتبتك</p><button class="btn-primary" onclick="window.location.href=\'login.html\'">تسجيل الدخول</button></div>';
-        return;
-    }
-    const favBooks = allBooks.filter(b => userFavorites.includes(b.id));
-    document.getElementById('libraryPage').innerHTML = `<h2>مكتبتي</h2><div class="books-grid">${favBooks.length ? favBooks.map(b => renderBookCard(b, true)).join('') : '<p>لا توجد كتب مفضلة</p>'}</div>`;
-    initLazyLoad();
-    attachDataLinks();
-}
-
-async function renderAbout() {
-    document.getElementById('aboutPage').innerHTML = `<div style="background:var(--surface); border-radius:1.5rem; padding:2rem;"><h1>عالم بين سطور (WBL)</h1><p>منصة عربية رائدة لتمكين الكتّاب والقراء.</p><button class="btn-primary" data-link="/explore">ابدأ القراءة الآن</button></div>`;
-    attachDataLinks();
-}
-
-async function renderBookDetail(params) {
-    const bookId = params.id;
-    window.currentBookId = bookId;
-    let book = allBooks.find(b => b.id === bookId);
-    if (!book) {
-        const snap = await db.collection('books').doc(bookId).get();
-        if (snap.exists) book = { id: snap.id, ...snap.data() };
-        else return navigateTo('/');
-    }
-    await db.collection('books').doc(bookId).update({ views: firebase.firestore.FieldValue.increment(1) });
-    const chaptersSnap = await db.collection('books').doc(bookId).collection('chapters').orderBy('number').get();
-    const chapters = chaptersSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-    const isAuthor = currentUser && book.authorId === currentUser.uid;
-    let chaptersHtml = '';
-    if (book.bookType === 'pdf') chaptersHtml = `<div class="pdf-viewer"><iframe src="${book.pdfUrl}" width="100%" height="500px"></iframe></div>`;
-    else chaptersHtml = chapters.map(ch => `<div class="chapter-item" data-link="/read/${bookId}/${ch.number}"><span>📖 الفصل ${ch.number}: ${escapeHtml(ch.title)}</span><i class="fas fa-arrow-left"></i></div>`).join('');
-    if (isAuthor && book.bookType !== 'pdf') chaptersHtml += `<div style="margin-top:1rem;"><button class="btn-primary" id="manageChaptersBtn">📑 إدارة الفصول</button></div>`;
-    const html = `<div style="background:var(--surface); border-radius:1rem; padding:1.5rem;"><div style="display:flex; gap:1.5rem; flex-wrap:wrap;"><img src="${book.coverUrl || 'https://picsum.photos/id/104/200/300'}" style="width:160px; border-radius:0.8rem;"><div><h1>${escapeHtml(book.title)}</h1><p><span class="author-link" data-link="/author/${book.authorId}">✍️ ${escapeHtml(book.authorName)}</span></p><div>${(book.genres || []).map(g => `<span class="filter-chip">${g}</span>`).join('')}</div><p>⭐ ${(book.rating || 0).toFixed(1)} | 👁️ ${book.views || 0} | ❤️ ${book.likes || 0}</p><p>${escapeHtml(book.description)}</p><div><button class="btn-primary" data-link="/read/${bookId}">ابدأ القراءة</button> ${currentUser ? `<button class="btn-outline" onclick="toggleFavorite('${bookId}')">❤️ ${userFavorites.includes(bookId) ? 'أزل' : 'أضف للمفضلة'}</button>` : ''}</div></div></div><hr><h3>التقييم</h3><div id="ratingStars"></div><h3>الفصول</h3>${chaptersHtml}</div>`;
-    document.getElementById('bookDetailPage').innerHTML = html;
-    attachDataLinks();
-    if (isAuthor) document.getElementById('manageChaptersBtn')?.addEventListener('click', () => navigateTo(`/manage-chapters/${bookId}`));
-    let ratingStarsDiv = document.getElementById('ratingStars');
-    if (ratingStarsDiv) {
-        let userRating = 0;
-        if (currentUser) {
-            const rateDoc = await db.collection('ratings').doc(`${currentUser.uid}_${bookId}`).get();
-            if (rateDoc.exists) userRating = rateDoc.data().value;
-        }
-        let starsHtml = '';
-        for (let i = 1; i <= 5; i++) starsHtml += `<i class="fas fa-star" style="cursor:pointer; color:${i <= userRating ? '#fbbf24' : '#d1d5db'}; font-size:1.8rem; margin:0.2rem;" onclick="rateBook('${bookId}',${i})"></i>`;
-        ratingStarsDiv.innerHTML = starsHtml;
-    }
-}
-
-async function renderReader(params) {
-    const bookId = params.id;
-    let chapterNum = params.chapter ? parseInt(params.chapter) : null;
-    const book = allBooks.find(b => b.id === bookId);
-    if (!book) return navigateTo('/');
-    if (book.bookType === 'pdf') {
-        document.getElementById('readerPage').innerHTML = `<div class="pdf-viewer"><iframe src="${book.pdfUrl}" width="100%" height="85vh"></iframe></div><button class="btn-outline" data-link="/book/${bookId}">العودة</button>`;
-        attachDataLinks();
-        return;
-    }
-    const chaptersSnap = await db.collection('books').doc(bookId).collection('chapters').orderBy('number').get();
-    const chapters = chaptersSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-    if (chapters.length === 0) { showToast('لا توجد فصول'); return navigateTo(`/book/${bookId}`); }
-    if (!chapterNum) chapterNum = chapters[0].number;
-    const currentChapter = chapters.find(ch => ch.number === chapterNum);
-    if (!currentChapter) return navigateTo(`/book/${bookId}`);
-    const currentIndex = chapters.findIndex(ch => ch.number === chapterNum);
-    const prevChapter = currentIndex > 0 ? chapters[currentIndex - 1] : null;
-    const nextChapter = currentIndex < chapters.length - 1 ? chapters[currentIndex + 1] : null;
-    const html = `<div style="background:var(--surface); border-radius:1rem; padding:1.5rem;"><div style="display:flex; justify-content:space-between;"><h2>${escapeHtml(currentChapter.title)}</h2><button class="btn-outline" data-link="/book/${bookId}">العودة</button></div><div class="reader-content">${escapeHtml(currentChapter.content).replace(/\n/g, '<br>')}</div><div style="display:flex; justify-content:space-between; margin-top:2rem;">${prevChapter ? `<button class="btn-outline" data-link="/read/${bookId}/${prevChapter.number}">« الفصل السابق</button>` : '<span></span>'}${nextChapter ? `<button class="btn-outline" data-link="/read/${bookId}/${nextChapter.number}">الفصل التالي »</button>` : '<span></span>'}</div></div>`;
-    document.getElementById('readerPage').innerHTML = html;
-    attachDataLinks();
-}
-
-async function renderCreateBook() {
-    if (!currentUser) { window.location.href = 'login.html'; return; }
-    const html = `<div style="background:var(--surface); padding:1.5rem; border-radius:1.5rem;"><h2>📖 كتاب جديد</h2><select id="bookTypeSelect"><option value="chapters">نص فصول (محرر)</option><option value="pdf">ملف PDF</option></select><div id="pdfUploadArea" style="display:none; margin:1rem 0;"><input type="file" id="pdfFile" accept="application/pdf"></div><input id="title" placeholder="العنوان" class="auth-input"><textarea id="desc" rows="3" placeholder="الوصف" class="auth-input"></textarea><input type="file" id="coverImage" accept="image/*"><div id="genresPicker"></div><button class="btn-primary" id="saveBook">نشر الكتاب</button></div>`;
-    document.getElementById('createBookPage').innerHTML = html;
-    const genresList = ['فانتازيا', 'أكشن', 'مغامرات', 'غموض', 'رعب', 'تاريخي', 'دراما', 'رومانسي', 'خيال علمي', 'كوميدي', 'نفسي', 'فلسفي', 'تطوير الذات', 'ديني', 'أطفال'];
-    let selected = [];
-    const picker = document.getElementById('genresPicker');
-    picker.innerHTML = genresList.map(g => `<button type="button" class="genre-option" data-genre="${g}" style="margin:0.2rem; padding:0.3rem 0.8rem; border-radius:2rem; border:1px solid var(--border); background:var(--background); cursor:pointer;">${g}</button>`).join('');
-    picker.querySelectorAll('.genre-option').forEach(btn => btn.addEventListener('click', () => {
-        btn.classList.toggle('active');
-        if (btn.classList.contains('active')) selected.push(btn.dataset.genre);
-        else selected = selected.filter(g => g !== btn.dataset.genre);
-        btn.style.background = btn.classList.contains('active') ? 'var(--primary)' : 'var(--background)';
-        btn.style.color = btn.classList.contains('active') ? 'white' : 'var(--text)';
-    }));
-    document.getElementById('bookTypeSelect').addEventListener('change', () => { document.getElementById('pdfUploadArea').style.display = document.getElementById('bookTypeSelect').value === 'pdf' ? 'block' : 'none'; });
-    document.getElementById('saveBook').onclick = async () => {
-        const title = document.getElementById('title').value.trim();
-        const desc = document.getElementById('desc').value.trim();
-        if (!title || !desc || selected.length === 0) return showToast('املأ الحقول واختر تصنيفاً');
-        let coverUrl = 'https://picsum.photos/id/20/200/300';
-        const coverFile = document.getElementById('coverImage').files[0];
-        if (coverFile) { const ref = storage.ref(`covers/${Date.now()}.${coverFile.name.split('.').pop()}`); await ref.put(coverFile); coverUrl = await ref.getDownloadURL(); }
-        let pdfUrl = null;
-        if (document.getElementById('bookTypeSelect').value === 'pdf') {
-            const pdfFile = document.getElementById('pdfFile').files[0];
-            if (!pdfFile) return showToast('يرجى رفع ملف PDF');
-            const pdfRef = storage.ref(`pdfs/${Date.now()}.pdf`); await pdfRef.put(pdfFile); pdfUrl = await pdfRef.getDownloadURL();
-        }
-        await db.collection('books').add({ title, description: desc, coverUrl, authorId: currentUser.uid, authorName: currentUser.username, genres: selected, views: 0, rating: 0, likes: 0, chaptersCount: 0, bookType: document.getElementById('bookTypeSelect').value, pdfUrl, createdAt: firebase.firestore.FieldValue.serverTimestamp() });
-        showToast('تم نشر الكتاب'); navigateTo('/publish');
-    };
-}
-
-async function renderManageChapters(params) {
-    const bookId = params.id;
-    if (!currentUser) return;
-    const bookSnap = await db.collection('books').doc(bookId).get();
-    if (bookSnap.data().authorId !== currentUser.uid) return navigateTo('/');
-    const chapters = await db.collection('books').doc(bookId).collection('chapters').orderBy('number').get();
-    const html = `<div><h2>إدارة فصول: ${bookSnap.data().title}</h2><button class="btn-primary" id="addChapterBtn">➕ إضافة فصل جديد</button><div id="chaptersList">${chapters.docs.map(doc => `<div class="chapter-item"><span>${doc.data().number}. ${doc.data().title}</span><div><button class="btn-outline" onclick="editChapter('${bookId}','${doc.id}',${doc.data().number})">تعديل</button><button class="btn-outline" onclick="deleteChapter('${bookId}','${doc.id}')">حذف</button></div></div>`).join('')}</div><button class="btn-outline" data-link="/book/${bookId}">رجوع</button></div>`;
-    document.getElementById('manageChaptersPage').innerHTML = html;
-    document.getElementById('addChapterBtn')?.addEventListener('click', () => navigateTo(`/add-chapter/${bookId}`));
-    attachDataLinks();
-}
-
-async function renderAddChapter(params) {
-    const bookId = params.id;
-    const bookSnap = await db.collection('books').doc(bookId).get();
-    if (!currentUser || bookSnap.data().authorId !== currentUser.uid) return navigateTo('/');
-    const chaptersCount = (await db.collection('books').doc(bookId).collection('chapters').get()).size;
-    const nextNumber = chaptersCount + 1;
-    const html = `<div><h2>إضافة فصل جديد</h2><input id="chapterTitle" placeholder="عنوان الفصل" class="auth-input"><textarea id="chapterContent" rows="10" placeholder="محتوى الفصل..." class="auth-input"></textarea><button class="btn-primary" id="saveChapter">حفظ الفصل</button><button class="btn-outline" data-link="/manage-chapters/${bookId}">إلغاء</button></div>`;
-    document.getElementById('addChapterPage').innerHTML = html;
-    document.getElementById('saveChapter').onclick = async () => {
-        const title = document.getElementById('chapterTitle').value.trim();
-        const content = document.getElementById('chapterContent').value.trim();
-        if (!title || !content) return showToast('املأ العنوان والمحتوى');
-        await db.collection('books').doc(bookId).collection('chapters').add({ number: nextNumber, title, content, createdAt: firebase.firestore.FieldValue.serverTimestamp() });
-        await db.collection('books').doc(bookId).update({ chaptersCount: nextNumber });
-        showToast('تم إضافة الفصل'); navigateTo(`/manage-chapters/${bookId}`);
-    };
-    attachDataLinks();
-}
-
-async function renderEditChapter(params) {
-    const { bookId, chapterId, number } = params;
-    const chapSnap = await db.collection('books').doc(bookId).collection('chapters').doc(chapterId).get();
-    if (!chapSnap.exists) return navigateTo(`/manage-chapters/${bookId}`);
-    const data = chapSnap.data();
-    const html = `<div><h2>تعديل الفصل ${number}</h2><input id="chapterTitle" value="${escapeHtml(data.title)}" class="auth-input"><textarea id="chapterContent" rows="10" class="auth-input">${escapeHtml(data.content)}</textarea><button class="btn-primary" id="updateChapter">حفظ التعديلات</button><button class="btn-outline" data-link="/manage-chapters/${bookId}">إلغاء</button></div>`;
-    document.getElementById('editChapterPage').innerHTML = html;
-    document.getElementById('updateChapter').onclick = async () => {
-        const title = document.getElementById('chapterTitle').value.trim();
-        const content = document.getElementById('chapterContent').value.trim();
-        if (!title || !content) return showToast('املأ البيانات');
-        await db.collection('books').doc(bookId).collection('chapters').doc(chapterId).update({ title, content });
-        showToast('تم التحديث'); navigateTo(`/manage-chapters/${bookId}`);
-    };
-    attachDataLinks();
-}
-
-window.editChapter = (bookId, chapterId, number) => navigateTo(`/edit-chapter/${bookId}/${chapterId}/${number}`);
-window.deleteChapter = async (bookId, chapterId) => { if (confirm('هل أنت متأكد؟')) { await db.collection('books').doc(bookId).collection('chapters').doc(chapterId).delete(); showToast('تم حذف الفصل'); navigateTo(`/manage-chapters/${bookId}`); } };
-
-async function renderPublish() {
-    if (!currentUser) { window.location.href = 'login.html'; return; }
-    const userBooks = allBooks.filter(b => b.authorId === currentUser.uid);
-    const stats = { totalBooks: userBooks.length, totalViews: userBooks.reduce((s, b) => s + (b.views || 0), 0), totalFollowers: userFollowings.length };
-    document.getElementById('publishPage').innerHTML = `<div><h2>لوحة النشر</h2><div style="display:flex; gap:1rem; background:var(--surface); padding:1rem; border-radius:1rem; margin:1rem 0;"><div>📚 الكتب: ${stats.totalBooks}</div><div>👁️ المشاهدات: ${stats.totalViews}</div><div>👥 المتابعون: ${stats.totalFollowers}</div></div><button class="btn-primary" data-link="/create-book">📖 كتاب جديد</button><h3>كتبي</h3>${userBooks.map(b => `<div style="display:flex; justify-content:space-between; padding:0.8rem; border-bottom:1px solid var(--border);"><div><strong>${escapeHtml(b.title)}</strong><br>${b.bookType === 'pdf' ? 'PDF' : `فصول: ${b.chaptersCount || 0}`}</div><div><button class="btn-outline" data-link="/book/${b.id}">معاينة</button> ${b.bookType !== 'pdf' ? `<button class="btn-outline" data-link="/manage-chapters/${b.id}">الفصول</button>` : ''}</div></div>`).join('')}</div>`;
-    attachDataLinks();
-}
-
-async function renderProfile() {
-    if (!currentUser) return navigateTo('/');
-    document.getElementById('profilePage').innerHTML = `<div style="text-align:center;"><h2>${currentUser.username}</h2><p>${currentUser.email}</p><button class="btn-danger" id="logoutProfile">تسجيل الخروج</button></div>`;
-    document.getElementById('logoutProfile')?.addEventListener('click', async () => { await auth.signOut(); location.reload(); });
-}
-
-async function renderAuthorPage(params) {
-    const authorId = params.id;
-    window.currentAuthorId = authorId;
-    const userDoc = await db.collection('users').doc(authorId).get();
-    if (!userDoc.exists) return navigateTo('/');
-    const authorData = userDoc.data();
-    const authorBooks = allBooks.filter(b => b.authorId === authorId);
-    const followersSnap = await db.collection('followers').where('authorId', '==', authorId).get();
-    const followerCount = followersSnap.size;
-    const isFollowing = currentUser && userFollowings.includes(authorId);
-    const totalViews = authorBooks.reduce((s, b) => s + (b.views || 0), 0);
-    const level = Math.floor(authorBooks.length / 2) + 1;
-    const html = `<div style="background:var(--surface); border-radius:1rem; padding:1.5rem;"><div style="text-align:center;"><i class="fas fa-user-circle" style="font-size:4rem; color:var(--primary);"></i><h2>${escapeHtml(authorData.username)}</h2><div>مستوى ${level} <span class="badge">كاتب</span></div><div>📚 ${authorBooks.length} كتب | 👁️ ${totalViews} مشاهدة | 👥 ${followerCount} متابع</div>${currentUser && currentUser.uid !== authorId ? `<button class="btn-primary" onclick="toggleFollow('${authorId}','${authorData.username}')">${isFollowing ? 'إلغاء متابعة' : 'متابعة'}</button>` : ''}</div><hr><h3>كتب الكاتب</h3><div class="books-grid">${authorBooks.map(b => renderBookCard(b)).join('')}</div></div>`;
-    document.getElementById('authorPage').innerHTML = html;
-    initLazyLoad();
-    attachDataLinks();
-}
-
-// Sidebar & Navigation
-function openSidebar() { document.getElementById('sidebar').classList.add('open'); document.getElementById('sidebarOverlay').classList.add('active'); }
-function closeSidebar() { document.getElementById('sidebar').classList.remove('open'); document.getElementById('sidebarOverlay').classList.remove('active'); }
-function attachDataLinks() {
-    document.querySelectorAll('[data-link]').forEach(el => el.addEventListener('click', (e) => { e.preventDefault(); navigateTo(el.getAttribute('data-link')); closeSidebar(); }));
-    document.querySelectorAll('.author-link').forEach(el => el.addEventListener('click', (e) => { e.preventDefault(); navigateTo(el.getAttribute('data-link')); }));
-}
-
-// Router
-const routes = {
-    '/': { pageId: 'homePage', render: renderHome },
-    '/explore': { pageId: 'explorePage', render: renderExplore },
-    '/library': { pageId: 'libraryPage', render: renderLibrary },
-    '/publish': { pageId: 'publishPage', render: renderPublish },
-    '/profile': { pageId: 'profilePage', render: renderProfile },
-    '/book/:id': { pageId: 'bookDetailPage', render: renderBookDetail },
-    '/read/:id/:chapter?': { pageId: 'readerPage', render: renderReader },
-    '/create-book': { pageId: 'createBookPage', render: renderCreateBook },
-    '/manage-chapters/:id': { pageId: 'manageChaptersPage', render: renderManageChapters },
-    '/add-chapter/:id': { pageId: 'addChapterPage', render: renderAddChapter },
-    '/edit-chapter/:bookId/:chapterId/:number': { pageId: 'editChapterPage', render: renderEditChapter },
-    '/about': { pageId: 'aboutPage', render: renderAbout },
-    '/author/:id': { pageId: 'authorPage', render: renderAuthorPage }
-};
-
-async function navigateTo(path, push = true) {
-    showLoader(true);
-    const matched = Object.keys(routes).find(route => new RegExp('^' + route.replace(/:\w+/g, '([^/]+)') + '$').test(path));
-    if (!matched) { navigateTo('/'); return; }
-    const route = routes[matched];
-    const paramKeys = (matched.match(/:\w+/g) || []).map(k => k.slice(1));
-    const values = path.split('/').filter(Boolean);
-    const params = {};
-    paramKeys.forEach((k, i) => params[k] = values[i + (matched.startsWith('/') ? 1 : 0)]);
-    document.querySelectorAll('.page').forEach(p => p.classList.remove('active-page'));
-    document.getElementById(route.pageId).classList.add('active-page');
-    if (push) history.pushState({}, '', path);
-    await route.render(params);
-    showLoader(false);
-}
-
-window.addEventListener('popstate', () => navigateTo(window.location.pathname, false));
+window.addEventListener('hashchange', route);
 auth.onAuthStateChanged(async user => {
     currentUser = user;
-    updateSidebarUI();
-    if (user) await loadUserData();
-    await loadBooks(true);
-    navigateTo(window.location.pathname, false);
+    isAdmin = false; userFavorites = []; userFollowings = [];
+    try { if (user) await loadUserData(); } catch (e) { fail(e); }
+    updateSidebar();
+    route();
 });
-
-function updateSidebarUI() {
-    const profileDiv = document.getElementById('profileNavLink');
-    const logoutDiv = document.getElementById('logoutSidebar');
-    if (currentUser) {
-        profileDiv.innerHTML = `<div class="nav-link" data-link="/profile"><i class="fas fa-user-circle"></i> ${currentUser.username || 'حسابي'}</div>`;
-        logoutDiv.innerHTML = `<div class="nav-link" id="logoutSidebarBtn"><i class="fas fa-sign-out-alt"></i> تسجيل الخروج</div>`;
-        document.getElementById('logoutSidebarBtn')?.addEventListener('click', async () => { await auth.signOut(); location.reload(); });
-    } else {
-        profileDiv.innerHTML = `<div class="nav-link" id="loginSidebarBtn"><i class="fas fa-sign-in-alt"></i> دخول / حساب جديد</div>`;
-        document.getElementById('loginSidebarBtn')?.addEventListener('click', () => { window.location.href = 'login.html'; });
-        logoutDiv.innerHTML = '';
-    }
-    attachDataLinks();
-}
-
-document.getElementById('menuToggle').addEventListener('click', openSidebar);
-document.getElementById('closeSidebar').addEventListener('click', closeSidebar);
-document.getElementById('sidebarOverlay').addEventListener('click', closeSidebar);
-document.getElementById('fabPublish').addEventListener('click', () => {
-    if (currentUser) navigateTo('/create-book');
-    else window.location.href = 'login.html';
-});
-
-window.toggleFavorite = toggleFavorite;
-window.toggleFollow = toggleFollow;
-window.rateBook = rateBook;
-window.deleteChapter = deleteChapter;
-window.editChapter = editChapter;
