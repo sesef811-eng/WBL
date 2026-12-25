@@ -14,7 +14,7 @@
     <!-- Google Fonts -->
     <link href="https://fonts.googleapis.com/css2?family=Amiri:wght@400;700&family=Tajawal:wght@400;500;700;800&display=swap" rel="stylesheet">
     <!-- Custom Styles -->
-    <link rel="stylesheet" href="style.css?v=3">
+    <link rel="stylesheet" href="style.css?v=6">
 </head>
 <body>
 <div id="loadingSpinner" style="display:none;" class="loader-overlay"><div class="spinner"></div></div>
@@ -29,6 +29,9 @@
     <div class="nav-link" data-link="/library"><i class="fas fa-bookmark"></i> مكتبتي</div>
     <div class="nav-link" data-link="/publish"><i class="fas fa-feather-alt"></i> لوحة النشر</div>
     <div class="nav-link" data-link="/about"><i class="fas fa-info-circle"></i> من نحن</div>
+    <div class="nav-link" data-link="/rules"><i class="fas fa-book"></i> سياسة المحتوى</div>
+    <div class="nav-link" data-link="/privacy"><i class="fas fa-lock"></i> الخصوصية والحقوق</div>
+    <div id="adminNavLink"></div>
     <div id="profileNavLink"></div>
     <div id="logoutSidebar"></div>
 </div>
@@ -36,7 +39,7 @@
 <main id="view"></main>
 <footer>
     <strong>عالم بين سطور</strong><p>منصة عربية للإبداع والقراءة</p>
-    <p><a data-link="/about">من نحن وقواعد المجتمع</a> · <a data-link="/explore">المكتبة</a></p>
+    <p><a data-link="/about">من نحن</a> · <a data-link="/rules">سياسة المحتوى</a> · <a data-link="/privacy">الخصوصية</a> · <a data-link="/explore">المكتبة</a></p>
     <small>© 2026 WBL</small>
 </footer>
 <nav class="bottom-nav">
@@ -46,6 +49,6 @@
     <button data-link="/library"><i class="fas fa-bookmark"></i>مكتبتي</button>
     <button data-link="/publish"><i class="fas fa-feather-alt"></i>كتبي</button>
 </nav>
-<script src="app.js?v=3"></script>
+<script src="app.js?v=6"></script>
 </body>
 </html>
